@@ -146,17 +146,63 @@ def read_visible(pane_id, pane):
     return herdr("pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", str(rows)) or ""
 
 
+# A user prompt in Claude Code's transcript starts at column 0 with "❯ " (or "> ").
+PROMPT_RE = re.compile(r"^(?:❯|>) ?\S")
+RULE_RE = re.compile(r"^─{10,}")
+
+
+def last_reply(text):
+    """Agent output after the user's last prompt, or None if no prompt is found.
+
+    The live input box at the bottom (rule, "❯ ...", rule) is dropped first so a
+    half-typed prompt is not mistaken for the last message.
+    """
+    lines = text.splitlines()
+    for i in range(len(lines) - 1, 0, -1):
+        if lines[i].startswith(("❯", ">")) and RULE_RE.match(lines[i - 1]):
+            lines = lines[:i - 1]
+            break
+    for i in range(len(lines) - 1, -1, -1):
+        if PROMPT_RE.match(lines[i]):
+            return "\n".join(lines[i + 1:])
+    return None
+
+
+def read_last_reply(pane_id, pane):
+    """(text, scope): the agent's last reply as far as it is on screen, else the screen.
+
+    Only the screen is read: asking Herdr for long history is slow and scrolls the
+    agent pane while it loads.
+    """
+    screen = read_visible(pane_id, pane)
+    reply = last_reply(screen)
+    if reply is not None:
+        return reply, "última resposta"
+    return screen, "tela visível"
+
+
 # ---------------------------------------------------------------- path discovery
+
+# Claude Code prints attached/shown media as "[image] path (size)".
+SHOWN_RE = re.compile(r"\[(?:image|video|gif|media)\]", re.IGNORECASE)
+
+
+def extract_mentions(text):
+    """[(raw path, shown)] in order of appearance; shown = on an "[image] ..." line."""
+    out = []
+    for line in text.splitlines():
+        marker = SHOWN_RE.search(line)
+        for m in PATH_RE.finditer(line):
+            raw = (m.group(1) or m.group(2)).strip()
+            if raw.startswith("file://"):
+                raw = raw[len("file://"):]
+            out.append((raw.rstrip(".:"), bool(marker and marker.start() < m.start())))
+    return out
+
 
 def extract_paths(text):
     """Media path candidates in order of appearance (raw strings)."""
-    out = []
-    for m in PATH_RE.finditer(text):
-        raw = (m.group(1) or m.group(2)).strip()
-        if raw.startswith("file://"):
-            raw = raw[len("file://"):]
-        out.append(raw.rstrip(".:"))
-    return out
+    return [raw for raw, _ in extract_mentions(text)]
 
 
 def resolve(raw, cwds):
@@ -169,13 +215,18 @@ def resolve(raw, cwds):
 
 
 def find_media(text, cwds):
-    """Existing media files, oldest mention first, de-duplicated by last mention."""
-    seen = {}
-    for i, raw in enumerate(extract_paths(text)):
+    """[(path, shown)] for existing files, de-duplicated by last mention.
+
+    Ordered so the viewer (which opens the LAST item) lands on the newest media the
+    agent actually showed ("[image] ..."); paths only cited in prose come before them.
+    """
+    last, shown = {}, {}
+    for i, (raw, is_shown) in enumerate(extract_mentions(text)):
         path = resolve(raw, cwds)
         if path:
-            seen[path] = i
-    return sorted(seen, key=seen.get)
+            last[path] = i
+            shown[path] = shown.get(path, False) or is_shown
+    return [(p, shown[p]) for p in sorted(last, key=lambda p: (shown[p], last[p]))]
 
 
 def kind_of(path):
@@ -372,8 +423,10 @@ KEYS_HELP = "←/→ anterior/próximo · l lista · espaço pausa/anima · c co
 
 
 class Viewer:
-    def __init__(self, items, pane_id):
-        self.items = items
+    def __init__(self, items, pane_id, source=""):
+        self.items = [p for p, _ in items]
+        self.shown = {p for p, sh in items if sh}
+        self.source = source
         self.idx = len(items) - 1  # newest mention
         self.pane_id = pane_id
         self.mode = "view"  # or "list"
@@ -385,9 +438,11 @@ class Viewer:
     # -- drawing
     def header(self, cols):
         path = self.items[self.idx]
-        title = f" [{self.idx + 1}/{len(self.items)}] {os.path.basename(path)} "
+        how = "mostrada pelo agente" if path in self.shown else "citada no texto"
+        title = f" [{self.idx + 1}/{len(self.items)}] {os.path.basename(path)} · {how} "
+        src = f" {self.source} " if self.source else ""
         at(1, 1)
-        w("\x1b[2K\x1b[7m" + title[:cols].ljust(cols) + "\x1b[0m")
+        w("\x1b[2K\x1b[7m" + (title + src.rjust(max(0, cols - len(title))))[:cols].ljust(cols) + "\x1b[0m")
         at(2, 1)
         w("\x1b[2K\x1b[2m" + path[-cols:] + "\x1b[0m")
 
@@ -413,13 +468,14 @@ class Viewer:
 
     def render_list(self, rows, cols):
         at(1, 1)
-        w("\x1b[7m" + f" {len(self.items)} arquivos — ↑/↓ escolhe · enter abre · l volta ".ljust(cols)[:cols] + "\x1b[0m")
+        w("\x1b[7m" + f" {len(self.items)} arquivos (* = mostrado pelo agente) — ↑/↓ escolhe · enter abre · l volta ".ljust(cols)[:cols] + "\x1b[0m")
         height = rows - 2
         start = max(0, min(self.sel - height // 2, len(self.items) - height))
         for line, i in enumerate(range(start, min(len(self.items), start + height))):
             at(2 + line, 1)
             mark = "\x1b[7m" if i == self.sel else ""
-            label = f"{i + 1:>3}. [{kind_of(self.items[i])}] {self.items[i]}"
+            tag = "*" if self.items[i] in self.shown else " "
+            label = f"{i + 1:>3}.{tag}[{kind_of(self.items[i])}] {self.items[i]}"
             w(mark + label[-cols:].ljust(min(cols, len(label))) + "\x1b[0m")
 
     def render_view(self, rows, cols, cw, ch):
@@ -617,17 +673,32 @@ def cmd_view():
     if not pane:
         return message_and_wait("Não encontrei o painel de origem.")
     info = pane_info(pane)
-    text = read_visible(pane, info)
+    text, scope = read_last_reply(pane, info)
     items = find_media(text, pane_cwds(info))
-    log("view: cwds", pane_cwds(info), "text chars", len(text), "candidates",
+    if any(shown for _, shown in items):  # what the agent sent; cited paths are noise then
+        items = [it for it in items if it[1]]
+    log("view: scope", scope, "cwds", pane_cwds(info), "text chars", len(text), "candidates",
         extract_paths(text), "items", items, "size", term_size())
     if not items:
-        return message_and_wait(f"Nenhuma imagem, GIF ou vídeo visível no painel {pane}.")
-    run_viewer(items, pane)
+        return message_and_wait(f"Nenhuma imagem, GIF ou vídeo na {scope} do painel {pane}.")
+    run_viewer(items, pane, f"{scope} · {source_label(pane, info)}")
 
 
-def run_viewer(items, pane=None):
-    viewer = Viewer(items, pane)
+def source_label(pane_id, pane):
+    """'pane w1A:pT · tab-label · claude' for the popup header."""
+    try:
+        ctx = json.loads(os.environ.get("HERDR_PLUGIN_CONTEXT_JSON", "") or "{}")
+    except json.JSONDecodeError:
+        ctx = {}
+    same = ctx.get("focused_pane_id") == pane_id
+    parts = [f"painel {pane_id}",
+             ctx.get("tab_label") if same else None,
+             (ctx.get("focused_pane_agent") if same else None) or pane.get("agent")]
+    return " · ".join(p for p in parts if p)
+
+
+def run_viewer(items, pane=None, source=""):
+    viewer = Viewer(items, pane, source)
     resized = []
     signal.signal(signal.SIGWINCH, lambda *_: resized.append(1))
     setup_tty()
@@ -654,8 +725,10 @@ def run_viewer(items, pane=None):
 def cmd_scan(pane):
     """Debug helper: list media paths visible in a pane."""
     info = pane_info(pane)
-    for p in find_media(read_visible(pane, info), pane_cwds(info)):
-        print(p)
+    text, scope = read_last_reply(pane, info)
+    print(f"# {scope}")
+    for p, shown in find_media(text, pane_cwds(info)):
+        print(("* " if shown else "  ") + p)
 
 
 if __name__ == "__main__":
@@ -663,7 +736,8 @@ if __name__ == "__main__":
     if mode == "launch":
         cmd_launch()
     elif mode == "open":  # viewer.py open FILE... (straight from a shell)
-        run_viewer([os.path.abspath(p) for p in sys.argv[2:] if os.path.isfile(p)] or sys.exit("no files"))
+        run_viewer([(os.path.abspath(p), True) for p in sys.argv[2:] if os.path.isfile(p)]
+                   or sys.exit("no files"))
     elif mode == "scan":
         cmd_scan(sys.argv[2] if len(sys.argv) > 2 else source_pane_id())
     else:

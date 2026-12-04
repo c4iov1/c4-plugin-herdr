@@ -36,7 +36,42 @@ class FindMedia(unittest.TestCase):
                 open(os.path.join(d, name), "wb").close()
             text = "a.png\nout/b.gif\nmissing.png\na.png\n"
             got = viewer.find_media(text, [d])
-            self.assertEqual(got, [os.path.join(d, "out/b.gif"), os.path.join(d, "a.png")])
+            self.assertEqual(got, [(os.path.join(d, "out/b.gif"), False),
+                                   (os.path.join(d, "a.png"), False)])
+
+    def test_shown_media_beats_cited_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("shown.png", "cited.gif", "old.png"):
+                open(os.path.join(d, name), "wb").close()
+            text = ("  [image] old.png (1MB)\n"
+                    "  [image] shown.png (2MB)\n"
+                    "used cited.gif as reference\n")
+            got = viewer.find_media(text, [d])
+            # last item is what opens first: the newest "[image]" line, not the later prose
+            self.assertEqual([os.path.basename(p) for p, _ in got], ["cited.gif", "old.png", "shown.png"])
+            self.assertEqual([sh for _, sh in got], [False, True, True])
+
+    def test_marker_must_precede_path(self):
+        self.assertEqual(viewer.extract_mentions("a.png then [image] b.png"),
+                         [("a.png", False), ("b.png", True)])
+
+
+class LastReply(unittest.TestCase):
+    RULE = "─" * 40
+
+    def test_takes_text_after_last_prompt_and_drops_input_box(self):
+        text = "\n".join([
+            "❯ first question", "⏺ old answer", "  › [image] old.png (1KB)",
+            "❯ second question", "⏺ Bash(python3 gen.py)", "  › [image] new.png (2KB)", "⏺ done",
+            self.RULE, "❯ half typed a.png", self.RULE, "  status line",
+        ])
+        reply = viewer.last_reply(text)
+        self.assertIn("new.png", reply)
+        self.assertNotIn("old.png", reply)
+        self.assertNotIn("half typed", reply)
+
+    def test_no_prompt_marker(self):
+        self.assertIsNone(viewer.last_reply("plain shell output\nfoo.png\n"))
 
 
 class ReadKeys(unittest.TestCase):

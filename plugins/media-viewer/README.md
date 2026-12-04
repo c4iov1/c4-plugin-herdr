@@ -2,9 +2,19 @@
 
 Preview images, GIFs and videos that an agent mentions in its pane without leaving Herdr.
 
-Press the keybinding while focused on an agent pane: the plugin reads the pane's recent
-output, finds media paths (e.g. Claude Code's `[image] output/foo/bar.png (1.5MB)`),
-resolves them against the pane's working directory and opens a popup with the newest one.
+Press the keybinding while focused on an agent pane. The plugin reads the pane's screen
+(never long history: that is slow and scrolls the pane) and keeps only the agent's
+**last reply**: everything after the last user prompt line (`❯ ...` in Claude Code),
+minus the live input box. In it, it finds media paths, resolves
+them against the pane's working directory and every git worktree of that repository, and
+opens a popup.
+
+- If the reply has media the agent sent (`[image] output/foo/bar.png (1.5MB)` lines), only
+  those are listed, and the newest opens first.
+- Otherwise every media path cited in the reply (commands, prose) is listed.
+- With no prompt on screen (long reply, plain shell), the whole screen is searched.
+
+The popup header shows the scope used and the source pane, tab and agent.
 
 ## Rendering
 
