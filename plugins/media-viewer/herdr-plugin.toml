@@ -1,0 +1,21 @@
+id = "c4.media-viewer"
+name = "Media Viewer"
+version = "0.1.0"
+min_herdr_version = "0.9.1"
+description = "Preview images, GIFs and videos that an agent mentions in its pane, inside a Herdr popup."
+platforms = ["linux", "macos"]
+
+# Bind this action to a key, e.g. ctrl+y (see README).
+[[actions]]
+id = "view-media"
+title = "View media mentioned in the current pane"
+contexts = ["global", "workspace", "tab", "pane"]
+command = ["python3", "viewer.py", "launch"]
+
+[[panes]]
+id = "viewer"
+title = "Media Viewer"
+placement = "popup"
+width = "90%"
+height = "90%"
+command = ["python3", "viewer.py", "view"]
